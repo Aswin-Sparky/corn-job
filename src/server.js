@@ -2,250 +2,580 @@
 
 const express = require('express');
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const dns = require('dns').promises;
-const net = require('net');
+const mongoose = require('mongoose');
+const { Client, Job, serializeClient, serializeJob } = require('./models');
+const { sha256, safeEqual, normalizeHealthUrl, assertPublicHost, fetchHealth } = require('./security');
+const { migrateLegacyStoreIfNeeded } = require('./migrate');
 
-const app = express();
-app.disable('x-powered-by');
-app.use(express.json({ limit: '32kb' }));
-
-const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || '0.0.0.0';
-const DATA_FILE = path.resolve(process.env.DATA_FILE || './data/store.json');
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
-const MAX_JOBS = Math.max(1, Number(process.env.MAX_JOBS_PER_CLIENT || 10));
-const TIMEOUT_MS = Math.max(1000, Number(process.env.REQUEST_TIMEOUT_MS || 8000));
-const TICK_MS = Math.max(1000, Number(process.env.SCHEDULER_TICK_MS || 5000));
 const INTERVALS = new Set([1, 2]);
 
-if (ADMIN_API_KEY.length < 32) {
-  console.error('FATAL: Set ADMIN_API_KEY to a random secret of at least 32 characters.');
-  process.exit(1);
+function parsePositiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
-const id = () => crypto.randomUUID();
-const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
-const safeEqual = (a, b) => {
-  const aa = Buffer.from(String(a || ''));
-  const bb = Buffer.from(String(b || ''));
-  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
-};
-
-fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-if (!fs.existsSync(DATA_FILE)) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify({ clients: [], jobs: [] }, null, 2), { mode: 0o600 });
-}
-let store;
-try {
-  store = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-  if (!Array.isArray(store.clients) || !Array.isArray(store.jobs)) throw new Error('Invalid store schema');
-} catch (err) {
-  console.error('Cannot read DATA_FILE:', err.message);
-  process.exit(1);
-}
-let writeQueue = Promise.resolve();
-function persist() {
-  const snapshot = JSON.stringify(store, null, 2);
-  writeQueue = writeQueue.then(async () => {
-    const tmp = `${DATA_FILE}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tmp, snapshot, { mode: 0o600 });
-    await fs.promises.rename(tmp, DATA_FILE);
-  });
-  return writeQueue;
-}
-
-function adminOnly(req, res, next) {
-  const supplied = req.get('x-admin-api-key') || '';
-  if (!safeEqual(supplied, ADMIN_API_KEY)) return res.status(401).json({ error: 'Unauthorized' });
-  next();
-}
-function clientOnly(req, res, next) {
-  const supplied = req.get('x-client-token') || '';
-  if (!supplied) return res.status(401).json({ error: 'Missing client token' });
-  const client = store.clients.find(c => safeEqual(c.tokenHash, sha256(supplied)) && !c.revoked);
-  if (!client) return res.status(401).json({ error: 'Invalid client token' });
-  req.client = client;
-  next();
-}
-function normalizeHealthUrl(input) {
-  let u;
-  try { u = new URL(String(input || '').trim()); } catch { throw new Error('Enter a valid URL.'); }
-  if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Only HTTP and HTTPS URLs are allowed.');
-  if (u.username || u.password) throw new Error('URLs containing credentials are not allowed.');
-  if (u.search || u.hash) throw new Error('Remove query strings and fragments from the base URL.');
-  const cleanPath = u.pathname.replace(/\/+$/, '');
-  if (cleanPath.endsWith('/health')) u.pathname = cleanPath || '/health';
-  else u.pathname = `${cleanPath}/health`.replace(/^\/?/, '/');
-  return u.toString().replace(/\/$/, '/health');
-}
-function isPrivateIPv4(ip) {
-  const p = ip.split('.').map(Number);
-  if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  return p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224 ||
-    (p[0] === 169 && p[1] === 254) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
-    (p[0] === 192 && p[1] === 168) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
-    (p[0] === 192 && p[1] === 0 && p[2] === 0);
-}
-function isPrivateIPv6(ip) {
-  const s = ip.toLowerCase();
-  return s === '::' || s === '::1' || s.startsWith('fc') || s.startsWith('fd') ||
-    s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb') ||
-    s.startsWith('::ffff:127.') || s.startsWith('::ffff:10.') || s.startsWith('::ffff:192.168.');
-}
-async function assertPublicHost(urlString) {
-  const u = new URL(urlString);
-  const host = u.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) throw new Error('Local and internal hosts are not allowed.');
-  if (net.isIP(host)) {
-    if ((net.isIPv4(host) && isPrivateIPv4(host)) || (net.isIPv6(host) && isPrivateIPv6(host))) throw new Error('Private or reserved IP addresses are not allowed.');
-    return;
-  }
-  const records = await dns.lookup(host, { all: true, verbatim: true });
-  if (!records.length || records.some(r => net.isIPv4(r.address) ? isPrivateIPv4(r.address) : isPrivateIPv6(r.address))) {
-    throw new Error('The hostname resolves to a private or reserved address.');
-  }
-}
-async function fetchHealth(urlString) {
-  let current = urlString;
-  for (let redirects = 0; redirects <= 2; redirects++) {
-    await assertPublicHost(current);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    let response;
-    try {
-      response = await fetch(current, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: { 'user-agent': 'X-BOT-MD-KeepAlive/1.0', 'accept': 'application/json' }
-      });
-    } finally { clearTimeout(timer); }
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get('location');
-      if (!location || redirects === 2) return { status: response.status, ok: false, error: 'Redirect limit reached' };
-      current = new URL(location, current).toString();
-      continue;
-    }
-    try { await response.body?.cancel(); } catch {}
-    return { status: response.status, ok: response.ok };
-  }
-  return { status: 0, ok: false, error: 'Too many redirects' };
-}
-
-app.get('/health', (_req, res) => res.json({ status: 'healthy', service: 'X-BOT-MD-KEEPALIVE', timestamp: Date.now(), uptime: Math.floor(process.uptime()) }));
-app.get('/', (_req, res) => res.json({ service: 'X-BOT-MD-KEEPALIVE', status: 'active', version: '1.0.0' }));
-app.get('/api/status', (_req, res) => res.json({
-  status: 'active', clients: store.clients.filter(c => !c.revoked).length,
-  jobs: store.jobs.filter(j => j.enabled).length, uptime: Math.floor(process.uptime())
-}));
-
-// Admin provisions a unique client token. The token is shown only once.
-app.post('/api/admin/clients', adminOnly, async (req, res) => {
-  const name = String(req.body?.name || 'X-BOT-MD installation').trim().slice(0, 80);
-  const token = crypto.randomBytes(32).toString('base64url');
-  const client = { id: id(), name, tokenHash: sha256(token), createdAt: Date.now(), revoked: false };
-  store.clients.push(client);
-  await persist();
-  res.status(201).json({ id: client.id, name: client.name, token, warning: 'Save this token now. It cannot be retrieved later.' });
-});
-app.get('/api/admin/clients', adminOnly, (_req, res) => {
-  res.json(store.clients.map(({ tokenHash, ...c }) => c));
-});
-app.delete('/api/admin/clients/:id', adminOnly, async (req, res) => {
-  const c = store.clients.find(x => x.id === req.params.id);
-  if (!c) return res.status(404).json({ error: 'Client not found' });
-  c.revoked = true;
-  store.jobs.filter(j => j.clientId === c.id).forEach(j => { j.enabled = false; });
-  await persist();
-  res.json({ success: true });
-});
-
-app.get('/api/jobs', clientOnly, (req, res) => {
-  res.json(store.jobs.filter(j => j.clientId === req.client.id).map(j => ({ ...j })));
-});
-app.post('/api/jobs', clientOnly, async (req, res) => {
-  const active = store.jobs.filter(j => j.clientId === req.client.id);
-  if (active.length >= MAX_JOBS) return res.status(429).json({ error: `Maximum of ${MAX_JOBS} URLs per installation reached.` });
-  let url;
-  try { url = normalizeHealthUrl(req.body?.url); await assertPublicHost(url); }
-  catch (e) { return res.status(400).json({ error: e.message }); }
-  const intervalMinutes = Number(req.body?.intervalMinutes || 1);
-  if (!INTERVALS.has(intervalMinutes)) return res.status(400).json({ error: 'Interval must be 1 or 2 minutes.' });
-  if (active.some(j => j.url === url)) return res.status(409).json({ error: 'This URL is already registered.' });
-  const now = Date.now();
-  const job = {
-    id: id(), clientId: req.client.id, url, intervalMinutes, enabled: req.body?.enabled !== false,
-    createdAt: now, lastRunAt: null, nextRunAt: now, lastStatus: null, lastOk: null, lastError: null
+function readConfig(env = process.env) {
+  return {
+    port: parsePositiveInt(env.PORT, 3000, 1, 65535),
+    host: env.HOST || '0.0.0.0',
+    mongodbUri: (env.MONGODB_URI || env.DATABASE_URL || '').trim(),
+    adminApiKey: env.ADMIN_API_KEY || '',
+    maxJobs: parsePositiveInt(env.MAX_JOBS_PER_CLIENT, 10, 1, 1000),
+    timeoutMs: parsePositiveInt(env.REQUEST_TIMEOUT_MS, 8000, 1000, 60000),
+    tickMs: parsePositiveInt(env.SCHEDULER_TICK_MS, 5000, 1000, 300000),
+    concurrency: parsePositiveInt(env.SCHEDULER_CONCURRENCY, 5, 1, 20),
+    rateLimitMax: parsePositiveInt(env.RATE_LIMIT_MAX, 120, 0, 100000),
+    rateLimitWindowMs: parsePositiveInt(env.RATE_LIMIT_WINDOW_MS, 60000, 1000, 3600000),
+    legacyDataFile: env.DATA_FILE || './data/store.json'
   };
-  store.jobs.push(job);
-  await persist();
-  res.status(201).json(job);
-});
-app.patch('/api/jobs/:id', clientOnly, async (req, res) => {
-  const job = store.jobs.find(j => j.id === req.params.id && j.clientId === req.client.id);
-  if (!job) return res.status(404).json({ error: 'Job not found' });
-  if (typeof req.body?.enabled === 'boolean') {
-    job.enabled = req.body.enabled;
-    job.nextRunAt = job.enabled ? Date.now() : null;
-  }
-  if (req.body?.intervalMinutes !== undefined) {
-    const n = Number(req.body.intervalMinutes);
-    if (!INTERVALS.has(n)) return res.status(400).json({ error: 'Interval must be 1 or 2 minutes.' });
-    job.intervalMinutes = n;
-    if (job.enabled) job.nextRunAt = Date.now();
-  }
-  await persist();
-  res.json(job);
-});
-app.delete('/api/jobs/:id', clientOnly, async (req, res) => {
-  const index = store.jobs.findIndex(j => j.id === req.params.id && j.clientId === req.client.id);
-  if (index < 0) return res.status(404).json({ error: 'Job not found' });
-  store.jobs.splice(index, 1);
-  await persist();
-  res.json({ success: true });
-});
-app.get('/api/jobs/:id/history', clientOnly, (req, res) => {
-  const job = store.jobs.find(j => j.id === req.params.id && j.clientId === req.client.id);
-  if (!job) return res.status(404).json({ error: 'Job not found' });
-  res.json({ jobId: job.id, lastRunAt: job.lastRunAt, lastStatus: job.lastStatus, lastOk: job.lastOk, lastError: job.lastError });
-});
-
-let ticking = false;
-async function schedulerTick() {
-  if (ticking) return;
-  ticking = true;
-  try {
-    const now = Date.now();
-    const due = store.jobs.filter(j => j.enabled && j.nextRunAt !== null && j.nextRunAt <= now);
-    for (const job of due) {
-      // Advance before network I/O so a slow endpoint cannot cause duplicate scheduling.
-      job.nextRunAt = now + job.intervalMinutes * 60_000;
-      job.lastRunAt = now;
-      try {
-        const result = await fetchHealth(job.url);
-        job.lastStatus = result.status;
-        job.lastOk = result.ok;
-        job.lastError = result.error || null;
-      } catch (err) {
-        job.lastStatus = 0;
-        job.lastOk = false;
-        job.lastError = err.name === 'AbortError' ? 'Request timed out' : String(err.message || 'Request failed').slice(0, 200);
-      }
-      persist().catch(err => console.error('Store write failed:', err.message));
-    }
-  } finally { ticking = false; }
 }
-setInterval(() => schedulerTick().catch(err => console.error('Scheduler error:', err)), TICK_MS);
-schedulerTick().catch(err => console.error('Initial scheduler error:', err));
 
-app.use((err, _req, res, _next) => {
-  console.error('Request error:', err.message);
-  res.status(500).json({ error: 'Internal server error' });
-});
-app.listen(PORT, HOST, () => console.log(`X-BOT-MD Keep-Alive listening on ${HOST}:${PORT}`));
+function validateConfig(config) {
+  if (!config.adminApiKey || config.adminApiKey.length < 32) {
+    return 'FATAL: Set ADMIN_API_KEY to a random secret of at least 32 characters.';
+  }
+  if (!config.mongodbUri) {
+    return 'FATAL: Set MONGODB_URI (or DATABASE_URL) to a valid MongoDB connection string.';
+  }
+  return null;
+}
 
-process.on('SIGTERM', async () => {
-  try { await writeQueue; } finally { process.exit(0); }
-});
+const asyncHandler = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+function createRateLimiter({ max, windowMs }) {
+  if (!max || max <= 0) return (_req, _res, next) => next();
+  const hits = new Map();
+  const cleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits) {
+      if (entry.resetAt <= now) hits.delete(key);
+    }
+  }, windowMs);
+  if (typeof cleanup.unref === 'function') cleanup.unref();
+
+  return (req, res, next) => {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    let entry = hits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    }
+    next();
+  };
+}
+
+function createApp(options = {}) {
+  const adminApiKey = options.adminApiKey ?? (process.env.ADMIN_API_KEY || '');
+  const maxJobs = parsePositiveInt(options.maxJobs ?? process.env.MAX_JOBS_PER_CLIENT, 10, 1, 1000);
+  const rateLimitMax = options.rateLimitMax ?? parsePositiveInt(process.env.RATE_LIMIT_MAX, 120, 0, 100000);
+  const rateLimitWindowMs = options.rateLimitWindowMs ?? parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60000, 1000, 3600000);
+  const checkHost = options.assertPublicHostImpl ?? assertPublicHost;
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    next();
+  });
+  app.use('/api', createRateLimiter({ max: rateLimitMax, windowMs: rateLimitWindowMs }));
+  app.use(express.json({ limit: '32kb' }));
+
+  function adminOnly(req, res, next) {
+    const supplied = req.get('x-admin-api-key') || '';
+    if (!safeEqual(supplied, adminApiKey)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    next();
+  }
+
+  const clientOnly = asyncHandler(async (req, res, next) => {
+    const supplied = req.get('x-client-token') || '';
+    if (!supplied) {
+      return res.status(401).json({ error: 'Missing client token' });
+    }
+    const tokenHash = sha256(supplied);
+    const client = await Client.findOne({ tokenHash, revoked: false }).lean();
+    if (!client || !safeEqual(client.tokenHash, tokenHash) || client.revoked) {
+      return res.status(401).json({ error: 'Invalid client token' });
+    }
+    req.client = serializeClient(client);
+    next();
+  });
+
+  app.get('/health', (_req, res) => {
+    const connected = mongoose.connection.readyState === 1;
+    res.status(connected ? 200 : 503).json({
+      status: connected ? 'healthy' : 'unhealthy',
+      service: 'X-BOT-MD-KEEPALIVE',
+      database: connected ? 'connected' : 'disconnected',
+      timestamp: Date.now(),
+      uptime: Math.floor(process.uptime())
+    });
+  });
+
+  app.get('/', (_req, res) => {
+    res.json({ service: 'X-BOT-MD-KEEPALIVE', status: 'active', version: '1.0.0' });
+  });
+
+  app.get(
+    '/api/status',
+    asyncHandler(async (_req, res) => {
+      const [clients, jobs] = await Promise.all([
+        Client.countDocuments({ revoked: false }),
+        Job.countDocuments({ enabled: true })
+      ]);
+      res.json({
+        status: 'active',
+        clients,
+        jobs,
+        uptime: Math.floor(process.uptime())
+      });
+    })
+  );
+
+  // Admin provisions a unique client token. The token is shown only once.
+  app.post(
+    '/api/admin/clients',
+    adminOnly,
+    asyncHandler(async (req, res) => {
+      const name = (String(req.body?.name ?? '').trim() || 'X-BOT-MD installation').slice(0, 80);
+      const token = crypto.randomBytes(32).toString('base64url');
+      const client = await Client.create({
+        id: crypto.randomUUID(),
+        name,
+        tokenHash: sha256(token),
+        createdAt: Date.now(),
+        revoked: false
+      });
+      res.status(201).json({
+        id: client.id,
+        name: client.name,
+        token,
+        warning: 'Save this token now. It cannot be retrieved later.'
+      });
+    })
+  );
+
+  app.get(
+    '/api/admin/clients',
+    adminOnly,
+    asyncHandler(async (_req, res) => {
+      const clients = await Client.find({}, { _id: 0, __v: 0, tokenHash: 0 })
+        .sort({ createdAt: 1 })
+        .lean();
+      res.json(clients.map(serializeClient));
+    })
+  );
+
+  app.delete(
+    '/api/admin/clients/:id',
+    adminOnly,
+    asyncHandler(async (req, res) => {
+      const client = await Client.findOneAndUpdate(
+        { id: req.params.id },
+        { $set: { revoked: true } },
+        { returnDocument: 'after' }
+      ).lean();
+      if (!client) {
+        return res.status(404).json({ error: 'Client not found' });
+      }
+      await Job.updateMany({ clientId: client.id }, { $set: { enabled: false } });
+      res.json({ success: true });
+    })
+  );
+
+  app.get(
+    '/api/jobs',
+    clientOnly,
+    asyncHandler(async (req, res) => {
+      const jobs = await Job.find({ clientId: req.client.id }, { _id: 0, __v: 0 })
+        .sort({ createdAt: 1 })
+        .lean();
+      res.json(jobs.map(serializeJob));
+    })
+  );
+
+  app.post(
+    '/api/jobs',
+    clientOnly,
+    asyncHandler(async (req, res) => {
+      const existingCount = await Job.countDocuments({ clientId: req.client.id });
+      if (existingCount >= maxJobs) {
+        return res.status(429).json({ error: `Maximum of ${maxJobs} URLs per installation reached.` });
+      }
+
+      let url;
+      try {
+        url = normalizeHealthUrl(req.body?.url);
+        await checkHost(url);
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+
+      const rawInterval = req.body?.intervalMinutes;
+      const intervalMinutes = rawInterval === undefined || rawInterval === null ? 1 : Number(rawInterval);
+      if (!INTERVALS.has(intervalMinutes)) {
+        return res.status(400).json({ error: 'Interval must be 1 or 2 minutes.' });
+      }
+
+      const duplicate = await Job.findOne({ clientId: req.client.id, url }).lean();
+      if (duplicate) {
+        return res.status(409).json({ error: 'This URL is already registered.' });
+      }
+
+      const now = Date.now();
+      const enabled = req.body?.enabled !== false;
+      try {
+        const created = await Job.create({
+          id: crypto.randomUUID(),
+          clientId: req.client.id,
+          url,
+          intervalMinutes,
+          enabled,
+          createdAt: now,
+          lastRunAt: null,
+          nextRunAt: enabled ? now : null,
+          lastStatus: null,
+          lastOk: null,
+          lastError: null
+        });
+        res.status(201).json(serializeJob(created));
+      } catch (err) {
+        if (err && err.code === 11000) {
+          return res.status(409).json({ error: 'This URL is already registered.' });
+        }
+        throw err;
+      }
+    })
+  );
+
+  app.patch(
+    '/api/jobs/:id',
+    clientOnly,
+    asyncHandler(async (req, res) => {
+      let nextInterval;
+      if (req.body?.intervalMinutes !== undefined) {
+        nextInterval = Number(req.body.intervalMinutes);
+        if (!INTERVALS.has(nextInterval)) {
+          return res.status(400).json({ error: 'Interval must be 1 or 2 minutes.' });
+        }
+      }
+
+      const existing = await Job.findOne({ id: req.params.id, clientId: req.client.id }).lean();
+      if (!existing) {
+        return res.status(404).json({ error: 'Job not found' });
+      }
+
+      const updates = {};
+      let resultingEnabled = existing.enabled;
+
+      if (typeof req.body?.enabled === 'boolean') {
+        resultingEnabled = req.body.enabled;
+        updates.enabled = resultingEnabled;
+        updates.nextRunAt = resultingEnabled ? Date.now() : null;
+      }
+      if (nextInterval !== undefined) {
+        updates.intervalMinutes = nextInterval;
+        if (resultingEnabled) {
+          updates.nextRunAt = Date.now();
+        }
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.json(serializeJob(existing));
+      }
+
+      const updated = await Job.findOneAndUpdate(
+        { id: req.params.id, clientId: req.client.id },
+        { $set: updates },
+        { returnDocument: 'after', projection: { _id: 0, __v: 0 } }
+      ).lean();
+
+      if (!updated) {
+        return res.status(404).json({ error: 'Job not found' });
+      }
+      res.json(serializeJob(updated));
+    })
+  );
+
+  app.delete(
+    '/api/jobs/:id',
+    clientOnly,
+    asyncHandler(async (req, res) => {
+      const deleted = await Job.findOneAndDelete({ id: req.params.id, clientId: req.client.id }).lean();
+      if (!deleted) {
+        return res.status(404).json({ error: 'Job not found' });
+      }
+      res.json({ success: true });
+    })
+  );
+
+  app.get(
+    '/api/jobs/:id/history',
+    clientOnly,
+    asyncHandler(async (req, res) => {
+      const job = await Job.findOne(
+        { id: req.params.id, clientId: req.client.id },
+        { _id: 0, id: 1, lastRunAt: 1, lastStatus: 1, lastOk: 1, lastError: 1 }
+      ).lean();
+      if (!job) {
+        return res.status(404).json({ error: 'Job not found' });
+      }
+      res.json({
+        jobId: job.id,
+        lastRunAt: job.lastRunAt,
+        lastStatus: job.lastStatus,
+        lastOk: job.lastOk,
+        lastError: job.lastError
+      });
+    })
+  );
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  app.use((err, _req, res, _next) => {
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    console.error('Request error:', err.message);
+    res.status(500).json({ error: 'Internal server error' });
+  });
+
+  return app;
+}
+
+function createScheduler(options = {}) {
+  const timeoutMs = parsePositiveInt(options.timeoutMs ?? process.env.REQUEST_TIMEOUT_MS, 8000, 1000, 60000);
+  const concurrency = parsePositiveInt(options.concurrency ?? process.env.SCHEDULER_CONCURRENCY, 5, 1, 20);
+  const fetchHealthFn = options.fetchHealthImpl ?? (url => fetchHealth(url, { timeoutMs }));
+  let ticking = false;
+  let stopped = false;
+  let activePromise = null;
+
+  async function processCandidate(candidate) {
+    const runAt = Date.now();
+    // Atomically claim and advance nextRunAt before network I/O to prevent duplicate executions.
+    const claimed = await Job.findOneAndUpdate(
+      {
+        id: candidate.id,
+        enabled: true,
+        nextRunAt: { $ne: null, $lte: runAt },
+        intervalMinutes: candidate.intervalMinutes
+      },
+      {
+        $set: {
+          lastRunAt: runAt,
+          nextRunAt: runAt + candidate.intervalMinutes * 60_000
+        }
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    if (!claimed) return;
+
+    let lastStatus = 0;
+    let lastOk = false;
+    let lastError = null;
+    try {
+      const result = await fetchHealthFn(claimed.url);
+      lastStatus = result.status;
+      lastOk = result.ok;
+      lastError = result.error || null;
+    } catch (err) {
+      lastStatus = 0;
+      lastOk = false;
+      lastError =
+        err.name === 'AbortError'
+          ? 'Request timed out'
+          : String(err.message || 'Request failed').slice(0, 200);
+    }
+
+    // Guard against concurrently disabled or deleted jobs before persisting run outcome.
+    await Job.updateOne(
+      { id: claimed.id, enabled: true },
+      { $set: { lastStatus, lastOk, lastError } }
+    );
+  }
+
+  async function runTick() {
+    const now = Date.now();
+    const due = await Job.find(
+      { enabled: true, nextRunAt: { $ne: null, $lte: now } },
+      { _id: 0, id: 1, intervalMinutes: 1 }
+    )
+      .sort({ nextRunAt: 1 })
+      .limit(200)
+      .lean();
+
+    if (due.length === 0) return;
+
+    let cursor = 0;
+    const workerCount = Math.min(concurrency, due.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!stopped && cursor < due.length) {
+        const candidate = due[cursor++];
+        try {
+          await processCandidate(candidate);
+        } catch (err) {
+          console.error(`Scheduler job error (${candidate.id}):`, err.message);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function tick() {
+    if (ticking || stopped) return Promise.resolve();
+    ticking = true;
+    activePromise = runTick().finally(() => {
+      ticking = false;
+      activePromise = null;
+    });
+    return activePromise;
+  }
+
+  return {
+    tick,
+    stop() {
+      stopped = true;
+    },
+    isRunning() {
+      return ticking;
+    },
+    async waitForIdle() {
+      if (activePromise) await activePromise.catch(() => {});
+    }
+  };
+}
+
+async function startServer(env = process.env) {
+  const config = readConfig(env);
+  const configError = validateConfig(config);
+  if (configError) {
+    console.error(configError);
+    process.exit(1);
+  }
+
+  mongoose.connection.on('error', err => {
+    console.error('MongoDB connection error:', err.message);
+  });
+  mongoose.connection.on('disconnected', () => {
+    console.warn('MongoDB disconnected');
+  });
+  mongoose.connection.on('reconnected', () => {
+    console.log('MongoDB reconnected');
+  });
+
+  try {
+    await mongoose.connect(config.mongodbUri, {
+      serverSelectionTimeoutMS: parsePositiveInt(env.MONGO_CONNECT_TIMEOUT_MS, 10000, 1000, 60000),
+      socketTimeoutMS: 45000,
+      maxPoolSize: 10
+    });
+    await Promise.all([Client.syncIndexes(), Job.syncIndexes()]);
+  } catch (err) {
+    console.error('FATAL: Could not connect to MongoDB:', err.message);
+    process.exit(1);
+  }
+
+  await migrateLegacyStoreIfNeeded({ dataFilePath: config.legacyDataFile });
+
+  const app = createApp({
+    adminApiKey: config.adminApiKey,
+    maxJobs: config.maxJobs,
+    rateLimitMax: config.rateLimitMax,
+    rateLimitWindowMs: config.rateLimitWindowMs
+  });
+  const scheduler = createScheduler({
+    timeoutMs: config.timeoutMs,
+    concurrency: config.concurrency
+  });
+
+  const server = await new Promise((resolve, reject) => {
+    const s = app.listen(config.port, config.host, () => {
+      console.log(`X-BOT-MD Keep-Alive listening on ${config.host}:${config.port}`);
+      resolve(s);
+    });
+    s.on('error', reject);
+  });
+
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 30_000;
+
+  const timer = setInterval(() => {
+    scheduler.tick().catch(err => console.error('Scheduler error:', err.message));
+  }, config.tickMs);
+  scheduler.tick().catch(err => console.error('Initial scheduler error:', err.message));
+
+  let shuttingDown = false;
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (signal) console.log(`Received ${signal}, shutting down gracefully...`);
+    clearInterval(timer);
+    scheduler.stop();
+    let exitCode = 0;
+    try {
+      await new Promise(resolve => {
+        server.close(() => resolve());
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+      });
+      await scheduler.waitForIdle();
+      await mongoose.connection.close();
+    } catch (err) {
+      console.error('Error during shutdown:', err.message);
+      exitCode = 1;
+    } finally {
+      process.exit(exitCode);
+    }
+  }
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', reason => {
+    console.error('Unhandled promise rejection:', reason);
+  });
+  process.on('uncaughtException', err => {
+    console.error('Uncaught exception:', err);
+    shutdown('uncaughtException');
+  });
+
+  return { app, server, scheduler, shutdown };
+}
+
+if (require.main === module) {
+  startServer().catch(err => {
+    console.error('FATAL: Startup failed:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  readConfig,
+  validateConfig,
+  createApp,
+  createScheduler,
+  startServer
+};

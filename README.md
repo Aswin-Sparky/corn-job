@@ -5,8 +5,8 @@ A standalone centralized scheduler. Deploy this service once; X-BOT-MD dashboard
 ## Important deployment requirements
 
 - Node.js 20+ (Node 22 recommended).
-- Run exactly **one instance/replica** of this service. The included scheduler is intentionally single-instance; multiple replicas would duplicate pings.
-- Configure persistent storage for `DATA_FILE`. Without persistent storage, client tokens and jobs can disappear on redeploy/restart.
+- **MongoDB** database (e.g., MongoDB Atlas or self-hosted MongoDB) configured via `MONGODB_URI` (or fallback `DATABASE_URL`) using a dedicated database name such as `/keepalive`.
+- Run **one instance/replica** of this service by default, though atomic `findOneAndUpdate` job claiming prevents duplicate executions across overlapping scheduler ticks.
 - The scheduler itself must stay awake. A sleeping free instance cannot reliably wake other services. Confirm the host's free-tier/background-worker rules; keep-alive pings may not be permitted or may not prevent sleep.
 - This project does not guarantee that Render/Koyeb/Railway will keep a free service awake. Provider policies and sleep behavior can change.
 
@@ -16,16 +16,33 @@ A standalone centralized scheduler. Deploy this service once; X-BOT-MD dashboard
 npm install
 cp .env.example .env
 # Set ADMIN_API_KEY to a random secret of 32+ characters
+# Set MONGODB_URI (e.g. mongodb://localhost:27017/keepalive)
 npm start
 ```
 
 The app reads environment variables directly. For local use, export them in your shell or use your hosting provider's environment settings. No dotenv dependency is included.
 
+### Environment variables
+
+- `ADMIN_API_KEY` (required): random secret of at least 32 characters (e.g. `openssl rand -base64 32`).
+- `MONGODB_URI` (required, or fallback `DATABASE_URL`): MongoDB connection string, e.g. `mongodb://localhost:27017/keepalive`. Startup fails fast if missing or unreachable.
+- `PORT`: HTTP port (default `3000`).
+- `HOST`: bind address (default `0.0.0.0`).
+- `MAX_JOBS_PER_CLIENT`: per-installation URL limit (default `10`).
+- `REQUEST_TIMEOUT_MS`: outbound health request timeout in ms (default `8000`).
+- `SCHEDULER_TICK_MS`: scheduler polling interval in ms (default `5000`).
+- `SCHEDULER_CONCURRENCY`: max concurrent health checks per tick (default `5`, range `1`–`20`).
+- `RATE_LIMIT_MAX`: max `/api/*` requests per IP per minute (`RATE_LIMIT_WINDOW_MS`, default `120`; set `0` to disable).
+
+### Migrating from legacy `store.json`
+
+If you are upgrading from an older JSON-file deployment, the service includes a safe one-time startup migration helper: if a legacy `DATA_FILE` (default `./data/store.json`) exists on disk **and** both the `clients` and `jobs` MongoDB collections are empty, it imports the existing records into MongoDB once on startup without modifying the file. Otherwise it starts fresh on MongoDB.
+
 ## Deploy
 
 Deploy as a Node.js web service or Docker service. Set:
 - `ADMIN_API_KEY`: long random secret (keep private).
-- `DATA_FILE`: path on a persistent disk/volume, e.g. `/var/data/store.json`.
+- `MONGODB_URI`: MongoDB connection string (keep private, use a dedicated database like `/keepalive`).
 - `MAX_JOBS_PER_CLIENT`: per-installation URL limit (default 10).
 
 Expose the service over HTTPS. Do not publish the admin key in frontend JavaScript or in a public repository.
@@ -90,7 +107,7 @@ All admin endpoints require `x-admin-api-key`.
 
 ## Health endpoints
 
-- `GET /health` service health.
+- `GET /health` service health and MongoDB connection state (`readyState`).
 - `GET /api/status` aggregate status (no secrets).
 
 Your monitored bot should expose `GET /health` returning a lightweight JSON response, for example:
@@ -108,9 +125,8 @@ Avoid doing expensive database queries on every health check.
 - The service rejects localhost/private/reserved target addresses and validates redirect destinations.
 - Do not expose admin routes through the dashboard.
 - Add your own reverse-proxy/WAF and operational monitoring for production.
-- This starter uses a JSON file as a simple persistent store and is intended for one scheduler instance. For high scale or multiple replicas, migrate jobs to PostgreSQL and use a distributed queue/leader election.
 - Check your hosting provider's acceptable-use policy before using automated pings to influence sleep behavior.
 
 ## Limitations
 
-This is a deployable starter project, not a high-availability monitoring platform. It executes due jobs sequentially, so very large job counts or slow endpoints can delay later checks. For larger deployments, add bounded concurrency, per-tenant quotas, metrics, audit logs, durable database storage, and a distributed scheduler.
+This service executes due jobs in bounded concurrent batches (configured via `SCHEDULER_CONCURRENCY`) and uses atomic MongoDB updates to avoid duplicate execution. For multi-region high-availability deployments, add external monitoring, metrics, and audit logging.

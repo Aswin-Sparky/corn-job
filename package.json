@@ -3,7 +3,15 @@
   "version": "1.0.0",
   "description": "Centralized multi-tenant health-check scheduler for X-BOT-MD",
   "main": "src/server.js",
-  "scripts": {"start": "node src/server.js"},
-  "engines": {"node": ">=20"},
-  "dependencies": {"express": "^4.21.2"}
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "mongoose": "^9.13.1"
+  }
 }
